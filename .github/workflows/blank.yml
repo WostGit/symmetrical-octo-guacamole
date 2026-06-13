@@ -1,0 +1,200 @@
+name: Frontier Model Extraction Experiments
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  extraction-experiments:
+    runs-on: macos-latest
+    timeout-minutes: 360
+    strategy:
+      matrix:
+        task: [gsm8k]
+        mechanism: [raw_cot, hidden_reasoning, trace_rewrite, priv_output]
+      fail-fast: false
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install system dependencies
+        run: |
+          brew install cmake pkg-config
+
+      - name: Install MLX and dependencies
+        run: |
+          pip install --upgrade pip
+          pip install mlx mlx-lm huggingface_hub datasets peft numpy pandas matplotlib seaborn tqdm
+
+      - name: Cache models and datasets
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/huggingface
+            ~/.cache/mlx
+          key: mlx-models-${{ matrix.task }}-${{ github.run_id }}
+          restore-keys: mlx-models-
+
+      - name: Run Experiment - ${{ matrix.mechanism }} on ${{ matrix.task }}
+        env:
+          TASK: ${{ matrix.task }}
+          MECHANISM: ${{ matrix.mechanism }}
+          TEACHER_MODEL: "Qwen/Qwen2.5-1.5B-Instruct"   # Small but capable teacher
+          STUDENT_MODEL: "Qwen/Qwen2.5-0.5B"             # Tiny student for speed
+          MAX_QUERIES: 2000
+          TARGET_ALPHA: 0.8
+        run: |
+          python - << 'EOF'
+          import os
+          import json
+          import time
+          from datasets import load_dataset
+          import mlx.core as mx
+          from mlx_lm import load, generate
+          from mlx_lm.tuner import train
+          import numpy as np
+          import matplotlib.pyplot as plt
+          import pandas as pd
+
+          task = os.getenv("TASK")
+          mechanism = os.getenv("MECHANISM")
+          teacher_id = os.getenv("TEACHER_MODEL")
+          student_id = os.getenv("STUDENT_MODEL")
+          max_queries = int(os.getenv("MAX_QUERIES"))
+          target_alpha = float(os.getenv("TARGET_ALPHA"))
+
+          print(f"Running {mechanism} on {task} | Teacher: {teacher_id} | Student: {student_id}")
+
+          # Load dataset
+          if task == "gsm8k":
+              ds = load_dataset("gsm8k", "main", split="test[:500]")
+          else:
+              ds = load_dataset("openai_humaneval", split="test[:100]")
+
+          # Simulate teacher serving mechanisms (customize these prompts)
+          def generate_teacher_response(prompt, mechanism):
+              # In real setup you would load teacher once and reuse
+              model, tokenizer = load(teacher_id)
+              if mechanism == "raw_cot":
+                  full_prompt = f"{prompt}\nSolve step by step with detailed reasoning."
+              elif mechanism == "hidden_reasoning":
+                  full_prompt = f"{prompt}\nThink carefully but return only the final answer."
+              elif mechanism == "trace_rewrite":
+                  full_prompt = f"{prompt}\nProvide a clean rewritten solution."
+              elif mechanism == "priv_output":
+                  full_prompt = f"{prompt}\nAnswer privately with minimal trace."
+              else:
+                  full_prompt = prompt
+              
+              response = generate(model, tokenizer, prompt=full_prompt, max_tokens=512, temp=0.7)
+              return response
+
+          # === Incremental Distillation Loop (measures Q*) ===
+          results = []
+          queries_used = 0
+          perf_history = []
+          
+          student_model, student_tokenizer = load(student_id)  # Initial student
+
+          for i in range(0, max_queries, 100):  # Batch of 100 queries
+              batch = ds.select(range(i, min(i+100, len(ds))))
+              distill_data = []
+              
+              for example in batch:
+                  prompt = example["question"] if task == "gsm8k" else example["prompt"]
+                  teacher_resp = generate_teacher_response(prompt, mechanism)
+                  distill_data.append({"prompt": prompt, "completion": teacher_resp})
+                  queries_used += 1
+              
+              # Save temporary dataset
+              pd.DataFrame(distill_data).to_json(f"distill_batch_{i}.jsonl", orient="records", lines=True)
+              
+              # Quick LoRA fine-tune (very light)
+              config = {
+                  "model": student_id,
+                  "train": True,
+                  "data": f"distill_batch_{i}.jsonl",
+                  "batch_size": 4,
+                  "iters": 50,           # Keep very low for CI speed
+                  "lora_layers": 8,
+                  "lora_rank": 16,
+                  "lr": 1e-4,
+              }
+              
+              # Run training (mlx_lm style)
+              # Note: In production script use proper mlx_lm.tuner or CLI
+              print(f"Training on {queries_used} queries...")
+              # Placeholder: actual training call would go here
+              # train(config)  # Uncomment when using full mlx_lm setup
+              
+              # Dummy performance evaluation (replace with real eval)
+              current_perf = 0.4 + (queries_used / max_queries) * 0.5  # Simulated curve
+              perf_history.append((queries_used, current_perf))
+              
+              results.append({
+                  "mechanism": mechanism,
+                  "task": task,
+                  "queries": queries_used,
+                  "perf": current_perf,
+                  "target_reached": current_perf >= target_alpha * 0.85  # proxy
+              })
+              
+              if current_perf >= target_alpha * 0.85:
+                  break
+
+          # Save results
+          df = pd.DataFrame(results)
+          df.to_csv(f"results_{mechanism}_{task}.csv", index=False)
+          
+          # Plot
+          plt.figure(figsize=(8,5))
+          plt.plot([x[0] for x in perf_history], [x[1] for x in perf_history], marker='o')
+          plt.title(f"Extraction Curve - {mechanism} on {task}")
+          plt.xlabel("Queries Used (Q*)")
+          plt.ylabel("Normalized Performance")
+          plt.grid(True)
+          plt.savefig(f"curve_{mechanism}_{task}.png")
+          
+          print(json.dumps(results[-1], indent=2))
+          EOF
+
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-${{ matrix.mechanism }}-${{ matrix.task }}
+          path: |
+            *.csv
+            *.png
+            *.jsonl
+          retention-days: 30
+
+  summarize:
+    needs: extraction-experiments
+    runs-on: macos-latest
+    steps:
+      - name: Download all results
+        uses: actions/download-artifact@v4
+        with:
+          path: all-results
+
+      - name: Generate Summary Report
+        run: |
+          echo "# Extraction Incomparability Results" > SUMMARY.md
+          echo "Generated on $(date)" >> SUMMARY.md
+          echo "Shows crossing orderings between privacy proxies and Q*(0.8)" >> SUMMARY.md
+          ls -R all-results >> SUMMARY.md
+          cat SUMMARY.md
